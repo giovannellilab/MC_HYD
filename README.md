@@ -104,7 +104,7 @@ kaijux -h
 
 MC-HYD requires **`kaijux`**, not the conventional `kaiju` taxonomy classification command.
 
-Kaiju 1.10.3 was used for the original release smoke tests. The [Bioconda build recipe](https://github.com/bioconda/bioconda-recipes/blob/master/recipes/kaiju/build.sh) installs the `kaiju*` executables, including `kaijux`.
+Kaiju 1.10.3 is the recommended version. The [Bioconda build recipe](https://github.com/bioconda/bioconda-recipes/blob/master/recipes/kaiju/build.sh) installs the `kaiju*` executables, including `kaijux`.
 
 For source installation and additional information, see the [official Kaiju repository](https://github.com/bioinformatics-centre/kaiju).
 
@@ -155,7 +155,7 @@ Input sequences must be in amino-acid FASTA format, with nonempty sequences and 
 
 The first whitespace-delimited token after `>` is used as the protein identifier. Original identifiers are preserved, but additional FASTA header descriptions are not included in the output.
 
-Selenocysteine (`U`) is converted to cysteine (`C`) in a temporary query FASTA, consistent with the original HMM development and validation procedure. The original input file is not modified.
+Selenocysteine (`U`) is converted to cysteine (`C`) in a temporary query FASTA, consistent with the bundled HMM library. The original input file is not modified.
 
 ### Annotation procedure
 
@@ -164,11 +164,21 @@ The script:
 1. Validates and normalizes the input protein sequences.
 2. Prepares the HMMER binary indexes using `hmmpress` if they are missing or outdated.
 3. Searches the protein sequences against the MC-HYD HMM library using `hmmscan`.
-4. Retains hits with a full-sequence score of at least **400 bits**.
+4. Retains hits meeting the group-specific minimum full-sequence bit score.
 5. Assigns each accepted protein to its highest-scoring hydrogenase subgroup.
 6. Generates protein-level annotations and subgroup-level counts.
 
-The **400-bit full-sequence score threshold** was established during HMM development and validation. It is applied during post-processing of the HMMER output.
+The following full-sequence bit-score thresholds are applied during post-processing:
+
+| Hydrogenase group | Minimum bitscore |
+|---|---:|
+| [Fe] | 400 |
+| [FeFe] | 400 |
+| [NiFe] groups 1–3 | 360 |
+| [NiFe] group 4 except 4f | 360 |
+| [NiFe] 4f | 390 |
+
+Each protein is assigned to the highest-scoring model among hits passing their respective thresholds. The lower [NiFe] thresholds improve recovery of divergent sequences, with a stricter 4f exception motivated by interference from EhrL homologs.
 
 Domain scores are not used for classification. The reported E-value is the full-sequence E-value. Equal-score ties retain the first hit encountered in the HMMER output.
 
@@ -193,7 +203,8 @@ hmmpress -f hmm/MC_HYD_DB_HMM_20261025.hmm
 | `hydrogenases.tsv` | Protein-level hydrogenase annotations |
 | `hydrogenase_summary.tsv` | Hydrogenase counts by family and subgroup |
 | `hmmscan.tbl` | Original HMMER tabular output |
-| `hmmscan.filtered.tbl` | HMMER tabular output filtered at 400 bits |
+| `hmmscan.filtered.tbl` | All hits passing their group-specific thresholds |
+| `hmm_thresholds.tsv` | Minimum full-sequence bit scores applied during the run |
 | `hmmscan.log` | HMMER report and diagnostics |
 
 The `hydrogenases.tsv` file contains:
@@ -226,7 +237,7 @@ Example values are illustrative.
 
 Only detected subgroups are included in the per-proteome summary.
 
-A protein absent from the predictions has no accepted hit under the operational 400-bit threshold. This does not establish biological absence of hydrogenases in an incomplete genome or proteome.
+A protein absent from the predictions has no accepted hit under the applicable group-specific threshold. This does not establish biological absence of hydrogenases in an incomplete genome or proteome.
 
 ## Metagenomic read annotation
 
@@ -339,7 +350,7 @@ kaijux \
     -z THREADS
 ```
 
-The classification parameters reproduce those used in the original MC-HYD development workflow.
+The classification parameters are:
 
 | Parameter | Value |
 |---|---|
@@ -352,7 +363,7 @@ The classification parameters reproduce those used in the original MC-HYD develo
 
 Parameters other than search mode, maximum substitutions, and thread count retain the Kaiju 1.10.3 defaults. Use the pinned Kaiju version to reproduce these settings.
 
-The HMMER 400-bit threshold does **not** apply to KaijuX scores.
+The KaijuX search-stage minimum score is distinct from the MC-HYD post-processing confidence thresholds. HMMER bit-score thresholds do not apply to KaijuX.
 
 Reference protein identifiers reported by KaijuX are mapped to hydrogenase families and subgroups using the bundled `protein_to_subgroup.tsv` file.
 
@@ -360,9 +371,9 @@ Reference protein identifiers reported by KaijuX are mapped to hydrogenase famil
 
 The counting unit is the **read pair**, rather than the individual sequencing read.
 
-R1 and R2 are classified independently, preserving the original MC-HYD benchmarking procedure rather than using Kaiju's native joint paired-end classification.
+R1 and R2 are classified independently, rather than using Kaiju's native joint paired-end classification.
 
-The final assignment for each read pair is the union of the hydrogenase subgroups supported by either mate.
+The candidate assignments for each read pair are the union of the hydrogenase subgroups supported by either mate. Confidence thresholds are subsequently applied to each pair/subgroup combination.
 
 The following rules apply:
 
@@ -382,11 +393,30 @@ For example:
 | Unclassified | [FeFe] A1 | [FeFe] A1 |
 | Unclassified | Unclassified | None |
 
-Each supported pair/subgroup combination generates one prediction row.
+Each candidate pair/subgroup combination generates one prediction row, including rejected candidates.
 
-The reported score is the highest observed KaijuX score supporting that subgroup across the two mates. Supporting reference protein identifiers are combined and deduplicated.
+The reported score is the highest observed KaijuX score supporting that subgroup across the two mates. Only reference protein identifiers associated with the highest score for that subgroup are retained and deduplicated.
 
 Because ambiguous read pairs can contribute to multiple subgroups, the sum of subgroup counts may exceed the total number of unique hydrogenase-positive read pairs.
+
+### Score thresholds and confidence categories
+
+MC-HYD applies the following confidence thresholds to the bundled reference FM-index:
+
+| Hydrogenase group | Minimum score | Confirmed score |
+|---|---:|---:|
+| [Fe] | 80 | 100 |
+| [NiFe] groups 1–3 | 80 | 100 |
+| [NiFe] group 4 | 90 | 120 |
+| [FeFe] | 120 | 200 |
+
+- `confirmed`: score at or above the confirmed threshold.
+- `unconfirmed`: score at or above the minimum threshold but below the confirmed threshold.
+- `rejected`: score below the minimum threshold.
+
+Confirmed and unconfirmed assignments constitute the combined retained abundance. Rejected candidates remain in the read-level table and per-sample summary, but are excluded from abundance matrices. Confidence is assigned separately to each supported subgroup. A pair may contribute to different confidence categories across subgroups; the sample-level summary counts each pair once at its highest confidence level. Applied thresholds are recorded per subgroup in `kaijux_thresholds.tsv`.
+
+The HMM and KaijuX workflows remain independent. HMM confirmation is not required for read-based annotation.
 
 ### Abundance normalization
 
@@ -401,7 +431,7 @@ $$
 
 where:
 
-- $N_{g,s}$ is the number of read pairs assigned to hydrogenase subgroup $g$ in sample $s$.
+- $N_{g,s}$ is the number of read pairs assigned to subgroup $g$ in sample $s$ for the relevant confidence category (confirmed plus unconfirmed for combined abundance).
 - $N_s$ is the total number of quality-controlled read pairs analyzed for sample $s$.
 
 For example, if 250 read pairs are assigned to a hydrogenase subgroup in a metagenome containing 50 million input read pairs:
@@ -440,8 +470,13 @@ results/
 │   ├── R2.log
 │   ├── hydrogenase_reads.tsv
 │   └── hydrogenase_read_summary.tsv
+├── kaijux_thresholds.tsv
 ├── hydrogenase_type_by_sample_raw.tsv
 ├── hydrogenase_type_by_sample_normalized.tsv
+├── hydrogenase_type_by_sample_confirmed_raw.tsv
+├── hydrogenase_type_by_sample_confirmed_normalized.tsv
+├── hydrogenase_type_by_sample_unconfirmed_raw.tsv
+├── hydrogenase_type_by_sample_unconfirmed_normalized.tsv
 ├── sample_summary.tsv
 └── COMPLETED
 ```
@@ -450,8 +485,8 @@ results/
 
 | File | Description |
 |---|---|
-| `hydrogenase_reads.tsv` | Read-pair-level hydrogenase assignments |
-| `hydrogenase_read_summary.tsv` | Raw and RPM-normalized abundance by hydrogenase subgroup |
+| `hydrogenase_reads.tsv` | All candidate pair/subgroup assignments, including rejected candidates |
+| `hydrogenase_read_summary.tsv` | Raw and RPM-normalized counts by subgroup and confidence |
 | `R1.log` | KaijuX diagnostics for forward reads |
 | `R2.log` | KaijuX diagnostics for reverse reads |
 
@@ -463,7 +498,8 @@ The `hydrogenase_reads.tsv` file contains:
 | `family` | Hydrogenase family |
 | `subgroup` | Supported hydrogenase subgroup |
 | `score` | Highest KaijuX score supporting the subgroup |
-| `protein_ids` | Comma-separated list of supporting reference protein identifiers |
+| `protein_ids` | Comma-separated reference IDs supporting the highest subgroup score |
+| `confidence` | `confirmed`, `unconfirmed` or `rejected` |
 
 KaijuX scores are not equivalent to HMMER bit scores.
 
@@ -473,27 +509,24 @@ The `hydrogenase_read_summary.tsv` file contains:
 |---|---|
 | `family` | Hydrogenase family |
 | `subgroup` | Hydrogenase subgroup |
-| `raw_reads` | Number of read pairs assigned to the subgroup |
-| `normalized_reads` | Read pairs per million input read pairs (RPM) |
+| `raw_reads` | Combined confirmed and unconfirmed pair count |
+| `normalized_reads` | Combined abundance in RPM |
+| `confirmed_raw_reads` | Confirmed pair count |
+| `confirmed_normalized_reads` | Confirmed RPM |
+| `unconfirmed_raw_reads` | Unconfirmed pair count |
+| `unconfirmed_normalized_reads` | Unconfirmed RPM |
+| `rejected_raw_reads` | Rejected candidate pair count |
+| `rejected_normalized_reads` | Rejected candidate RPM |
 
-Example for a sample containing 50 million read pairs:
-
-| family | subgroup | raw_reads | normalized_reads |
-|---|---|---:|---:|
-| [NiFe] | 1a | 250 | 5.000000 |
-| [NiFe] | 4i | 1200 | 24.000000 |
-| [FeFe] | A1 | 750 | 15.000000 |
-| [FeFe] | C3 | 50 | 1.000000 |
-
-Only detected subgroups are included in the individual sample summaries.
+All 39 subgroups are included, including zero-count subgroups.
 
 #### Combined abundance matrices
 
-Two abundance matrices are generated across all processed samples.
+Six abundance matrices are generated: raw and RPM-normalized counts for combined, confirmed-only and unconfirmed-only assignments. The combined matrices include confirmed and unconfirmed assignments.
 
 **`hydrogenase_type_by_sample_raw.tsv`**
 
-Contains raw read-pair counts for each hydrogenase subgroup and sample.
+Contains combined confirmed and unconfirmed read-pair counts for each subgroup and sample.
 
 | family | subgroup | sample_001 | sample_002 | sample_003 |
 |---|---|---:|---:|---:|
@@ -504,7 +537,7 @@ Contains raw read-pair counts for each hydrogenase subgroup and sample.
 
 **`hydrogenase_type_by_sample_normalized.tsv`**
 
-Contains RPM-normalized abundances for each hydrogenase subgroup and sample.
+Contains combined confirmed and unconfirmed RPM-normalized abundances for each subgroup and sample.
 
 | family | subgroup | sample_001 | sample_002 | sample_003 |
 |---|---|---:|---:|---:|
@@ -513,9 +546,16 @@ Contains RPM-normalized abundances for each hydrogenase subgroup and sample.
 | [FeFe] | A1 | 15.000000 | 24.500000 | 5.333333 |
 | [FeFe] | C3 | 1.000000 | 0.000000 | 1.500000 |
 
-Both matrices contain all 39 hydrogenase subgroups represented in the database, including those not detected in any sample. Undetected subgroups are reported as zero.
+The four additional matrices have the same structure:
 
-The two matrices have identical row and column ordering and can be imported directly into downstream statistical and visualization workflows.
+| File | Description |
+|---|---|
+| `hydrogenase_type_by_sample_confirmed_raw.tsv` | Confirmed raw counts |
+| `hydrogenase_type_by_sample_confirmed_normalized.tsv` | Confirmed RPM |
+| `hydrogenase_type_by_sample_unconfirmed_raw.tsv` | Unconfirmed raw counts |
+| `hydrogenase_type_by_sample_unconfirmed_normalized.tsv` | Unconfirmed RPM |
+
+All six matrices contain all 39 subgroups, including zeros for undetected subgroups, and have identical row and column ordering.
 
 Normalized values are reported with six decimal places.
 
@@ -526,41 +566,39 @@ The `sample_summary.tsv` file reports total sequencing depth and overall hydroge
 | Column | Description |
 |---|---|
 | `sample` | Sample directory name |
-| `read_pairs` | Total number of input read pairs |
-| `hydrogenase_positive_pairs` | Number of unique read pairs supporting at least one hydrogenase subgroup |
-| `hydrogenase_positive_pairs_normalized` | Hydrogenase-positive read pairs per million input read pairs |
+| `read_pairs` | Total input read pairs |
+| `hydrogenase_positive_pairs` | Unique pairs with at least one confirmed or unconfirmed assignment |
+| `hydrogenase_positive_pairs_normalized` | Retained pairs in RPM |
+| `confirmed_pairs` | Unique pairs with at least one confirmed assignment |
+| `confirmed_pairs_normalized` | Confirmed pairs in RPM |
+| `unconfirmed_pairs` | Unique pairs with unconfirmed assignments but no confirmed assignment |
+| `unconfirmed_pairs_normalized` | Unconfirmed pairs in RPM |
+| `rejected_pairs` | Unique candidate pairs with only rejected assignments |
+| `rejected_pairs_normalized` | Rejected pairs in RPM |
+| `unclassified_pairs` | Input pairs with no KaijuX candidate assignment |
 
-Example:
+The four pair-level categories are mutually exclusive and sum to the total input pair count. Hydrogenase-positive pairs are the sum of confirmed and unconfirmed pairs. Subgroup counts may exceed these unique-pair totals because a pair can support multiple subgroups.
 
-| sample | read_pairs | hydrogenase_positive_pairs | hydrogenase_positive_pairs_normalized |
-|---|---:|---:|---:|
-| sample_001 | 50000000 | 2200 | 44.000000 |
-| sample_002 | 40000000 | 1450 | 36.250000 |
-| sample_003 | 60000000 | 1200 | 20.000000 |
-
-Unlike the sum of individual subgroup counts, the number of hydrogenase-positive pairs counts each read pair only once, regardless of the number of supported subgroups.
-
-All example counts and abundances are illustrative.
+All example values are illustrative.
 
 ### Computational performance
 
 The read annotation workflow is designed to minimize computational overhead outside KaijuX.
 
 - Compressed FASTQ files are passed directly to KaijuX.
-- No intermediate FASTQ files are generated.
 - No preliminary FASTQ parsing or read counting is performed.
 - KaijuX output is streamed directly into Python.
 - Unclassified reads are counted and immediately discarded.
-- Only positive hydrogenase assignments are retained in memory.
+- Only KaijuX candidate assignments are retained in memory, including subsequently rejected candidates.
 - Read-pair and subgroup deduplication are performed in memory.
 - No temporary databases or intermediate classification tables are generated.
 - Only final results and diagnostic logs are written to disk.
 
 Samples are processed sequentially, and the read-level assignments for each sample are released from memory after its results have been written.
 
-The Python memory requirement therefore scales primarily with the number of hydrogenase-positive read pairs and their associated subgroup assignments within an individual sample, rather than with the total number of sequencing reads or samples.
+The Python memory requirement therefore scales primarily with the number of KaijuX candidate read pairs and their associated subgroup assignments within an individual sample, rather than with the total number of sequencing reads or samples.
 
-The full unfiltered KaijuX classification output is not retained.
+The full unfiltered KaijuX classification output is not retained. The candidate table preserves the maximum score and corresponding references for each pair/subgroup combination, permitting future score-threshold recalibration without rerunning KaijuX.
 
 ### Running on HPC systems
 
@@ -593,64 +631,25 @@ For large collections, individual samples or batches of samples can also be dist
 
 ### HMM-based protein annotation
 
-Established HMM validation at the 400-bit full-sequence score threshold found:
+The group-specific full-sequence bitscore thresholds are informed by internal and independent hydrogenase reference sequences, curated non-target homologs, and screening of complete microbial proteomes. The calibration panel includes 312,951 predicted proteins from 100 RefSeq assemblies. The more permissive [NiFe] thresholds accommodate divergent hydrogenases, while the stricter 4f cutoff limits interference from related non-target proteins.
 
-- 99.86% sensitivity on internal hydrogenase references.
-- 99.73% sensitivity on independent external hydrogenases.
-- Rejection of all 422 curated confounders.
-- Rejection of all 12,482 non-target GS-24-all proteins.
-- In an annotation-based screen of 576,073 reviewed UniProtKB/Swiss-Prot proteins, 59 were accepted and no unrelated-protein false positives were identified.
+Full-sequence score filtering can exclude fragmented hydrogenases, particularly in incomplete genomes or fragmented metagenomic assemblies.
 
-These are validation-set results, not a guarantee of equivalent performance for every sequence or sample.
+### KaijuX-based read annotation
 
-The Swiss-Prot screen depends on available annotations and their interpretation. It is not an exhaustive experimentally labelled specificity experiment.
+Read-classification calibration uses simulated reads from hydrogenase reference proteins, independent hydrogenases, curated confounders, reviewed UniProtKB/Swiss-Prot proteins, and microbial genomes. The Swiss-Prot screen comprises 2,988,588 simulated read pairs from 498,098 proteins.
 
-The stringent full-sequence threshold may also exclude fragmented hydrogenases, particularly those recovered from incomplete genomes or fragmented metagenomic assemblies.
+The calibration identifies subgroup-dependent recruitment of non-target sequence fragments, particularly from regulatory and chemotaxis proteins for [FeFe] C2 and C3, complex I and formate dehydrogenase proteins for A3, and rubrerythrin and other oxidoreductases for A1. Consequently, MC-HYD applies more stringent read-score thresholds to [FeFe] than to [NiFe]. Group 4 [NiFe] hydrogenases also receive stricter thresholds than groups 1–3 because of their similarity to non-hydrogenase respiratory complex subunits.
 
-### Kaiju-based read annotation
-
-Historical read-based validation results were verified from the development project's:
-
-```text
-results/external_art/read_pair_classification.tsv
-results/external_art/protein_classification.tsv
-results/confounder_art/read_pair_classification.tsv
-results/confounder_art/protein_classification.tsv
-```
-
-Results were extracted by filtering `method == kaiju`.
-
-| Historical Kaiju test | Correct only | Ambiguous | Wrong only | Undetected |
-|---|---:|---:|---:|---:|
-| External simulated read pairs (56,010) | 55,495 | 220 | 295 | 0 |
-| External source proteins (372) | 333 | 37 | 2 | 0 |
-
-An ambiguous call includes the expected subgroup and at least one additional subgroup. Expected external `C` annotations accepted C1–C3, consistent with the original analysis.
-
-Protein-level calls combine all simulated read pairs derived from each source protein.
-
-In the curated confounder simulation:
-
-| Validation unit | Total | False-positive calls | Rejected |
-|---|---:|---:|---:|
-| Simulated read pairs | 54,015 | 2,997 | 51,018 |
-| Source proteins | 422 | 105 | 317 |
-
-At the source-protein level, a false-positive call indicates that at least one simulated read pair derived from that protein received a hydrogenase assignment.
-
-Read-based confounder rejection is therefore not equivalent to HMM-level rejection.
-
-These results represent historical benchmarks, not a new validation of the final 7,134-protein/7,148-segment database release. The development notebooks used an earlier reference build.
-
-The final reference assets were supplied as finalized and copied without alteration or rebuilding. Original release smoke tests exercised the final assets and annotation wrappers on small existing-data subsets. They do not constitute a repeat benchmark or establish metagenomic abundance accuracy.
+Confidence categories reflect operational score thresholds for the bundled reference index, rather than calibrated probabilities of correct classification. Detection sensitivity and specificity vary among subgroups and depend on the abundance of related non-target proteins in the sampled community. Confirmed-only results provide a more conservative estimate; unconfirmed assignments are available separately for further investigation.
 
 ### Interpretation of hydrogenase abundance
 
 The protein-based and read-based annotation workflows serve different purposes and have different detection characteristics.
 
-HMM-based annotation identifies candidate hydrogenase catalytic-subunit proteins using subgroup-specific sequence models and a stringent full-sequence score threshold.
+HMM-based annotation identifies candidate hydrogenase catalytic-subunit proteins using subgroup-specific sequence models and group-specific full-sequence score thresholds.
 
-KaijuX-based annotation identifies hydrogenase-associated sequence fragments directly from metagenomic reads. A positive read assignment does not establish the presence of a complete catalytic gene, a functional hydrogenase complex, or hydrogenase activity.
+KaijuX-based annotation identifies hydrogenase-associated sequence fragments directly from metagenomic reads and reports confirmed and unconfirmed assignments separately. Combined abundance includes both categories; confirmed-only abundance provides a more conservative sequence-based estimate.
 
 Hydrogenase-associated read abundances can be affected by:
 
@@ -704,9 +703,9 @@ For protein annotation, the prediction and summary tables contain only their hea
 
 For read annotation:
 
-- The read-level prediction table contains only its header.
-- The individual sample summary contains only its header.
-- All subgroup abundances are zero in the combined matrices.
+- The read-level prediction table contains only its header if KaijuX reports no candidate hits; otherwise rejected candidates are retained.
+- The individual sample summary includes all 39 subgroups, with zero retained counts and any rejected counts.
+- All subgroup abundances are zero in the six abundance matrices.
 - The sample summary reports the input read-pair count and zero hydrogenase-positive pairs.
 
 Empty FASTQ inputs, in contrast, are treated as errors.
@@ -777,11 +776,11 @@ Report the MC-HYD database release, repository version or commit, annotation met
 
 Example for genome and MAG annotation:
 
-> Hydrogenases were identified and classified using the MC-HYD database (release 20261025; https://github.com/giovannellilab/MC_HYD) and HMMER hmmscan. Protein sequences were searched against a library of 39 subgroup-specific hidden Markov models, retaining the highest-scoring subgroup assignment for each protein with a full-sequence bit score of at least 400.
+> Hydrogenases were identified and classified using the MC-HYD database (release 20261025; https://github.com/giovannellilab/MC_HYD) and HMMER hmmscan. Protein sequences were searched against a library of 39 subgroup-specific hidden Markov models, retaining the highest-scoring passing subgroup assignment per protein. Minimum full-sequence bit scores were 400 for [Fe] and [FeFe], 360 for [NiFe] groups 1–3 and group 4 excluding 4f, and 390 for [NiFe] 4f.
 
 Example for metagenomic read annotation:
 
-> Hydrogenase-associated metagenomic reads were identified using the MC-HYD database (release 20261025; https://github.com/giovannellilab/MC_HYD) and KaijuX in greedy mode, allowing up to three substitutions (`-a greedy -e 3`). Quality-controlled paired-end reads were classified independently, and hydrogenase subgroup assignments were combined across mates. Each read pair contributed at most one count per subgroup, retaining ambiguous assignments to multiple subgroups. Hydrogenase-associated read abundances were normalized to the total number of quality-controlled read pairs and expressed as read pairs per million input read pairs (RPM).
+> Hydrogenase-associated metagenomic reads were identified using the MC-HYD database (release 20261025; https://github.com/giovannellilab/MC_HYD) and KaijuX in greedy mode, allowing up to three substitutions (`-a greedy -e 3`). Quality-controlled paired-end reads were classified independently, and hydrogenase subgroup assignments were combined across mates. Each read pair contributed at most one count per subgroup, retaining ambiguous assignments to multiple subgroups. Minimum/confirmed KaijuX scores were 80/100 for [Fe] and [NiFe] groups 1–3, 90/120 for [NiFe] group 4, and 120/200 for [FeFe]. Confirmed and unconfirmed counts were reported separately and in combination; rejected candidates were excluded from abundance estimates. Hydrogenase-associated read abundances were normalized to the total number of quality-controlled read pairs and expressed as read pairs per million input read pairs (RPM).
 
 ## Licenses
 
