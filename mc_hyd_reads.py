@@ -18,6 +18,47 @@ MAPPING = ROOT / "kaiju/protein_to_subgroup.tsv"
 
 MATE = re.compile(r"(?<![A-Za-z0-9])R([12])(?![A-Za-z0-9])", re.I)
 
+# Minimum and confirmed KaijuX score thresholds.
+# Calibrated for the full-length MC-HYD reference database.
+THRESHOLDS = {
+    "[Fe]": (80, 100),
+    "[FeFe]": (120, 200),
+    "[NiFe] 1-3": (80, 100),
+    "[NiFe] 4": (90, 120),
+}
+
+CONFIDENCE_LEVELS = ("confirmed", "unconfirmed", "rejected")
+
+
+def confidence_group(family, subgroup):
+    if family == "[NiFe]":
+        if subgroup.startswith("4"):
+            return "[NiFe] 4"
+
+        if subgroup.startswith(("1", "2", "3")):
+            return "[NiFe] 1-3"
+
+        raise ValueError(f"Unknown [NiFe] subgroup: {subgroup}")
+
+    if family in ("[Fe]", "[FeFe]"):
+        return family
+
+    raise ValueError(f"Unknown hydrogenase family: {family}")
+
+
+def get_confidence(family, subgroup, score):
+    minimum, confirmed = THRESHOLDS[
+        confidence_group(family, subgroup)
+    ]
+
+    if score >= confirmed:
+        return "confirmed"
+
+    if score >= minimum:
+        return "unconfirmed"
+
+    return "rejected"
+
 
 def available_threads():
     allocated = int(os.environ.get("SLURM_CPUS_PER_TASK", "0"))
@@ -61,7 +102,9 @@ def find_pair(folder):
         pairs[key][mate] = path
 
     if len(pairs) != 1 or set(next(iter(pairs.values()), {})) != {1, 2}:
-        raise ValueError(f"Expected exactly one R1/R2 FASTQ.gz pair in {folder}")
+        raise ValueError(
+            f"Expected exactly one R1/R2 FASTQ.gz pair in {folder}"
+        )
 
     pair = next(iter(pairs.values()))
 
@@ -76,7 +119,11 @@ def load_mapping():
             if protein in mapping:
                 raise ValueError(f"Duplicate reference ID: {protein}")
 
+            confidence_group(family, subgroup)
             mapping[protein] = (family, subgroup)
+
+    if not mapping:
+        raise ValueError("Empty reference mapping")
 
     return mapping
 
@@ -123,13 +170,20 @@ def classify(fastq, threads, mapping, hits, log):
 
                 score = int(fields[2])
 
-                proteins = fields[3].split(",")
+                proteins = [
+                    protein
+                    for protein in fields[3].split(",")
+                    if protein
+                ]
+
+                if not proteins:
+                    raise ValueError(
+                        f"Missing reference IDs at record {total}"
+                    )
+
                 calls = hits.setdefault(read_id, {})
 
                 for protein in proteins:
-                    if not protein:
-                        continue
-
                     group = mapping.get(protein)
 
                     if group is None:
@@ -137,18 +191,15 @@ def classify(fastq, threads, mapping, hits, log):
 
                     if group in calls:
                         previous_score, refs = calls[group]
-                        refs.add(protein)
 
                         if score > previous_score:
-                            calls[group] = (score, refs)
+                            calls[group] = (score, {protein})
+
+                        elif score == previous_score:
+                            refs.add(protein)
 
                     else:
                         calls[group] = (score, {protein})
-
-                if not any(proteins):
-                    raise ValueError(
-                        f"Missing reference IDs at record {total}"
-                    )
 
             if proc.wait():
                 raise RuntimeError(
@@ -192,8 +243,12 @@ def run_sample(name, r1, r2, output, threads, mapping):
     if n1 == 0:
         raise ValueError(f"{name}: No input reads")
 
-    positive = len(hits)
-    counts = Counter()
+    counts = {
+        confidence: Counter()
+        for confidence in CONFIDENCE_LEVELS
+    }
+
+    pair_counts = Counter()
     normalization_factor = 1_000_000 / n1
 
     with (destination / "hydrogenase_reads.tsv").open(
@@ -207,20 +262,46 @@ def run_sample(name, r1, r2, output, threads, mapping):
             "family",
             "subgroup",
             "score",
-            "protein_ids"
+            "protein_ids",
+            "confidence"
         ])
 
         for read_id, calls in hits.items():
-            for (family, subgroup), (score, refs) in calls.items():
+            pair_confidence = "rejected"
+
+            for (family, subgroup), (score, refs) in sorted(calls.items()):
+
+                confidence = get_confidence(
+                    family, subgroup, score
+                )
+
                 writer.writerow([
                     read_id,
                     family,
                     subgroup,
                     score,
-                    ",".join(sorted(refs))
+                    ",".join(sorted(refs)),
+                    confidence
                 ])
 
-                counts[family, subgroup] += 1
+                counts[confidence][family, subgroup] += 1
+
+                if confidence == "confirmed":
+                    pair_confidence = "confirmed"
+
+                elif (
+                    confidence == "unconfirmed"
+                    and pair_confidence == "rejected"
+                ):
+                    pair_confidence = "unconfirmed"
+
+            pair_counts[pair_confidence] += 1
+
+    counts["combined"] = (
+        counts["confirmed"] + counts["unconfirmed"]
+    )
+
+    all_groups = sorted(set(mapping.values()))
 
     with (destination / "hydrogenase_read_summary.tsv").open(
         "w", newline=""
@@ -232,25 +313,48 @@ def run_sample(name, r1, r2, output, threads, mapping):
             "family",
             "subgroup",
             "raw_reads",
-            "normalized_reads"
+            "normalized_reads",
+            "confirmed_raw_reads",
+            "confirmed_normalized_reads",
+            "unconfirmed_raw_reads",
+            "unconfirmed_normalized_reads",
+            "rejected_raw_reads",
+            "rejected_normalized_reads"
         ])
 
-        for (family, subgroup), count in sorted(counts.items()):
+        for family, subgroup in all_groups:
+            group = (family, subgroup)
+
+            combined = counts["combined"][group]
+            confirmed = counts["confirmed"][group]
+            unconfirmed = counts["unconfirmed"][group]
+            rejected = counts["rejected"][group]
+
             writer.writerow([
                 family,
                 subgroup,
-                count,
-                f"{count * normalization_factor:.6f}"
+                combined,
+                f"{combined * normalization_factor:.6f}",
+                confirmed,
+                f"{confirmed * normalization_factor:.6f}",
+                unconfirmed,
+                f"{unconfirmed * normalization_factor:.6f}",
+                rejected,
+                f"{rejected * normalization_factor:.6f}"
             ])
+
+    positive = pair_counts["confirmed"] + pair_counts["unconfirmed"]
 
     print(
         f"{name}: {n1:,} pairs; "
-        f"{positive:,} positive; "
-        f"{positive * normalization_factor:.3f} RPM",
+        f"{pair_counts['confirmed']:,} confirmed; "
+        f"{pair_counts['unconfirmed']:,} unconfirmed; "
+        f"{pair_counts['rejected']:,} rejected; "
+        f"{positive * normalization_factor:.3f} retained RPM",
         flush=True
     )
 
-    return counts, n1, positive
+    return counts, n1, pair_counts
 
 
 def main():
@@ -298,61 +402,102 @@ def main():
 
     args.output.mkdir(parents=True)
 
+    # Record the exact thresholds used in this run.
+
+    with (args.output / "kaijux_thresholds.tsv").open(
+        "w", newline=""
+    ) as handle:
+
+        writer = csv.writer(handle, delimiter="\t")
+
+        writer.writerow([
+            "family",
+            "subgroup",
+            "minimum_score",
+            "confirmed_score"
+        ])
+
+        for family, subgroup in groups:
+            minimum, confirmed = THRESHOLDS[
+                confidence_group(family, subgroup)
+            ]
+
+            writer.writerow([
+                family,
+                subgroup,
+                minimum,
+                confirmed
+            ])
+
     results = {}
     totals = {}
 
     print(f"Samples: {len(samples)}", flush=True)
     print(f"KaijuX threads: {args.threads}", flush=True)
 
+    for group, (minimum, confirmed) in THRESHOLDS.items():
+        print(
+            f"{group}: minimum={minimum}, confirmed={confirmed}",
+            flush=True
+        )
+
     for name, r1, r2 in samples:
-        counts, total, positive = run_sample(
+        counts, total, pair_counts = run_sample(
             name, r1, r2, args.output, args.threads, mapping
         )
 
         results[name] = counts
-        totals[name] = (total, positive)
+        totals[name] = (total, pair_counts)
 
     normalization_factors = {
         name: 1_000_000 / total
-        for name, (total, positive) in totals.items()
+        for name, (total, _) in totals.items()
     }
 
-    # Raw hydrogenase abundance matrix
+    # Raw and RPM-normalized hydrogenase abundance matrices.
+    # Preserve the original filenames for combined assignments.
 
-    with (args.output / "hydrogenase_type_by_sample_raw.tsv").open(
-        "w", newline=""
-    ) as handle:
+    for confidence in ("combined", "confirmed", "unconfirmed"):
 
-        writer = csv.writer(handle, delimiter="\t")
-        writer.writerow(["family", "subgroup", *results])
+        suffix = "" if confidence == "combined" else f"_{confidence}"
 
-        for family, subgroup in groups:
-            writer.writerow([
-                family,
-                subgroup,
-                *(results[s].get((family, subgroup), 0) for s in results)
-            ])
+        for normalized in (False, True):
 
-    # RPM-normalized hydrogenase abundance matrix
+            abundance = "normalized" if normalized else "raw"
 
-    with (args.output / "hydrogenase_type_by_sample_normalized.tsv").open(
-        "w", newline=""
-    ) as handle:
+            filename = (
+                f"hydrogenase_type_by_sample{suffix}_{abundance}.tsv"
+            )
 
-        writer = csv.writer(handle, delimiter="\t")
-        writer.writerow(["family", "subgroup", *results])
+            with (args.output / filename).open(
+                "w", newline=""
+            ) as handle:
 
-        for family, subgroup in groups:
-            writer.writerow([
-                family,
-                subgroup,
-                *(
-                    f"{results[s].get((family, subgroup), 0) * normalization_factors[s]:.6f}"
-                    for s in results
-                )
-            ])
+                writer = csv.writer(handle, delimiter="\t")
+                writer.writerow(["family", "subgroup", *results])
 
-    # Sample-level summary
+                for family, subgroup in groups:
+                    group = (family, subgroup)
+
+                    values = [
+                        results[sample][confidence].get(group, 0)
+                        for sample in results
+                    ]
+
+                    if normalized:
+                        values = [
+                            f"{count * normalization_factors[sample]:.6f}"
+                            for sample, count in zip(results, values)
+                        ]
+
+                    writer.writerow([
+                        family,
+                        subgroup,
+                        *values
+                    ])
+
+    # Sample-level summary.
+    # Each pair is counted once at its highest confidence level.
 
     with (args.output / "sample_summary.tsv").open(
         "w", newline=""
@@ -364,15 +509,39 @@ def main():
             "sample",
             "read_pairs",
             "hydrogenase_positive_pairs",
-            "hydrogenase_positive_pairs_normalized"
+            "hydrogenase_positive_pairs_normalized",
+            "confirmed_pairs",
+            "confirmed_pairs_normalized",
+            "unconfirmed_pairs",
+            "unconfirmed_pairs_normalized",
+            "rejected_pairs",
+            "rejected_pairs_normalized",
+            "unclassified_pairs"
         ])
 
-        for name, (total, positive) in totals.items():
+        for name, (total, pair_counts) in totals.items():
+
+            confirmed = pair_counts["confirmed"]
+            unconfirmed = pair_counts["unconfirmed"]
+            rejected = pair_counts["rejected"]
+
+            positive = confirmed + unconfirmed
+            unclassified = total - confirmed - unconfirmed - rejected
+
+            factor = normalization_factors[name]
+
             writer.writerow([
                 name,
                 total,
                 positive,
-                f"{positive * normalization_factors[name]:.6f}"
+                f"{positive * factor:.6f}",
+                confirmed,
+                f"{confirmed * factor:.6f}",
+                unconfirmed,
+                f"{unconfirmed * factor:.6f}",
+                rejected,
+                f"{rejected * factor:.6f}",
+                unclassified
             ])
 
     (args.output / "COMPLETED").touch()
